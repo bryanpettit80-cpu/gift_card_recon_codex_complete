@@ -122,12 +122,20 @@ def test_mark_read_accepts_only_unread_candidate_and_submits_exact_hash(monkeypa
                                     attachment_id="att1", digest=hashlib.sha256(ACTIVITY).hexdigest())
 
 
-def test_sender_has_one_verified_recipient_and_will_not_replay():
+def test_sender_has_one_verified_recipient_and_will_not_replay(tmp_path):
     service = MagicMock()
     messages = service.users().messages()
     messages.list.return_value.execute.return_value = {}
     messages.send.return_value.execute.return_value = {"id": "sent-id"}
-    files = [{"name": "summary.html", "content": mail._encode(b"<p>Synthetic report</p>")}]
+    attachments = {
+        "Richmond.xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"richmond"),
+        "Virginia Beach.xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"virginia beach"),
+        "summary.pdf": ("application/pdf", b"pdf evidence"),
+        "summary.html": ("text/html", b"<p>Synthetic report</p>"),
+    }
+    for name, (_, content) in attachments.items():
+        (tmp_path / name).write_bytes(content)
+    files = mail._delivery_files(tmp_path / name for name in attachments)
 
     assert mail._send_delivery(service, ADDRESS, AOL, "run-1", "Gift Card summary", "Report attached", files) == "sent-id"
     sent = messages.send.call_args.kwargs
@@ -137,7 +145,8 @@ def test_sender_has_one_verified_recipient_and_will_not_replay():
     assert wire_message["To"] == AOL
     assert wire_message["Cc"] is None and wire_message["Bcc"] is None
     assert wire_message["Message-ID"] == mail._delivery_identity("run-1", ADDRESS, AOL)[0]
-    assert next(wire_message.iter_attachments()).get_filename() == "summary.html"
+    assert {part.get_filename(): (part.get_content_type(), part.get_payload(decode=True))
+            for part in wire_message.iter_attachments()} == attachments
     messages.send.return_value.execute.assert_called_once_with(num_retries=0)
 
 
@@ -174,11 +183,17 @@ def test_delivery_identity_and_sent_lookup_require_exact_aol_recipient():
         mail._find_delivery(service, ADDRESS, AOL, "run-1")
 
 
-def test_weekly_sent_search_uses_verified_digest_when_gmail_rewrites_message_id():
+@pytest.mark.parametrize("key_prefix, other_prefix", [
+    ("gift-card-weekly-aol-", "gift-card-weekly-aol-workbooks-"),
+    ("gift-card-weekly-aol-workbooks-", "gift-card-weekly-aol-"),
+])
+def test_weekly_sent_search_uses_verified_digest_when_gmail_rewrites_message_id(key_prefix, other_prefix):
     service = MagicMock()
     messages = service.users().messages()
-    key = "gift-card-weekly-aol-2026-12-27"
+    key = key_prefix + "2026-12-27"
     _, digest = mail._delivery_identity(key, ADDRESS, AOL)
+    _, other_digest = mail._delivery_identity(other_prefix + "2026-12-27", ADDRESS, AOL)
+    assert digest != other_digest
     actual_id = "<provider+assigned=123@mail.gmail.com>"
     subject = "Gift Card Reconciliation | Week ending 2026-12-27"
     messages.list.return_value.execute.side_effect = [
@@ -189,6 +204,8 @@ def test_weekly_sent_search_uses_verified_digest_when_gmail_rewrites_message_id(
     messages.get.return_value.execute.side_effect = [
         {"id": "other-same-subject", "labelIds": ["SENT"], "payload": {"headers": [
             {"name": "Subject", "value": subject}, {"name": "To", "value": AOL},
+            {"name": "From", "value": ADDRESS}, {"name": "Message-ID", "value": "<other@mail.gmail.com>"},
+            {"name": "X-Gift-Card-Delivery-Key", "value": other_digest},
         ]}},
         {"id": "sent-id", "labelIds": ["SENT"], "payload": {"headers": [
             {"name": name, "value": value} for name, value in expected.items()
@@ -202,10 +219,10 @@ def test_weekly_sent_search_uses_verified_digest_when_gmail_rewrites_message_id(
     )
 
 
-def test_two_deliveries_with_same_verified_digest_block_replay():
+@pytest.mark.parametrize("key", ["gift-card-weekly-aol-2026-12-27", "gift-card-weekly-aol-workbooks-2026-12-27"])
+def test_two_deliveries_with_same_verified_digest_block_replay(key):
     service = MagicMock()
     messages = service.users().messages()
-    key = "gift-card-weekly-aol-2026-12-27"
     _, digest = mail._delivery_identity(key, ADDRESS, AOL)
     subject = "Gift Card Reconciliation | Week ending 2026-12-27"
     messages.list.return_value.execute.side_effect = [

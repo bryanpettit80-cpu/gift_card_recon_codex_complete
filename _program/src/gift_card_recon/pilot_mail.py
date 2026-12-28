@@ -284,7 +284,7 @@ def _delivery_identity(delivery_key: str, sender: str, recipient: str) -> tuple[
 def _find_sent_delivery(service: Any, sender: str, recipient: str, delivery_key: str) -> _SentDelivery | None:
     rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
     ids = set(_list_ids(service, f"in:sent rfc822msgid:{rfc_id}"))
-    week = re.fullmatch(r"gift-card-weekly-aol-(\d{4}-\d{2}-\d{2})", delivery_key)
+    week = re.fullmatch(r"gift-card-weekly-aol-(?:workbooks-)?(\d{4}-\d{2}-\d{2})", delivery_key)
     subject = None
     if week:
         week_end = week[1]

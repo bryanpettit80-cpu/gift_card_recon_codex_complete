@@ -33,7 +33,7 @@ class Mail:
         return None
 
     def send_delivery(self, key, subject, body, attachments):
-        self.sent.append((key, subject, body, attachments))
+        self.sent.append((key, subject, body, tuple((path.name, path.read_bytes()) for path in attachments)))
         if self.uncertain:
             raise RuntimeError("Response unavailable after submission.")
         return "gmail-receipt"
@@ -88,40 +88,81 @@ def test_conflicting_activity_is_held_without_read_changes(tmp_path, monkeypatch
     assert not (tmp_path / "saved").exists()
 
 
-def test_verified_digest_attaches_evidence_and_links_private_workbook(tmp_path):
+def archive_workbook(operations, store, location, outcome, content):
+    package = operations / "04 Archive" / "Weekly Reconciliation" / f"{store} {location}" / "2026" / "2026-W51"
+    name = f"Gift_Card_Reconciliation_{store}_2026-W51.xlsx"
+    path = package / "report" / name
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    (package / "weekly_manifest.json").write_text(json.dumps({
+        "store": store, "period": "2026-W51", "week": {"end": WEEK.isoformat()},
+        "status": outcome.status, "result_id": outcome.result_id,
+        "artifacts": {"archived_workbook": {
+            "relative_path": f"report/{name}", "size_bytes": len(content), "sha256": sha256(content).hexdigest(),
+        }},
+    }), encoding="utf-8")
+    return path
+
+
+def test_digest_attaches_both_verified_published_workbooks_and_the_evidence_pdf(tmp_path):
     mail = Mail()
     evidence = tmp_path / "evidence.pdf"
-    result = pilot.StoreOutcome("REVIEW", "Payment variance.", workbook="local copy", evidence=[str(evidence)])
-    result.workbook_url = "https://www.dropbox.com/home/Example?preview=Gift_Card.xlsx"
+    evidence.write_bytes(b"evidence")
+    edited = tmp_path / "edited.xlsx"
+    edited.write_bytes(b"edited after publication")
+    richmond = pilot.StoreOutcome("REVIEW", "Payment variance.", result_id="richmond",
+                                  workbook=str(edited), evidence=[str(evidence)])
+    virginia_beach = pilot.StoreOutcome("PASS", "Verified.", result_id="vb", workbook="Virginia Beach workbook")
+    richmond_archive = archive_workbook(tmp_path, "9354", "Richmond", richmond, b"published Richmond workbook")
+    vb_archive = archive_workbook(tmp_path, "9355", "Virginia Beach", virginia_beach, b"published VB workbook")
+    results = {"9354": richmond, "9355": virginia_beach}
 
-    assert pilot._deliver_once(mail, WEEK, {"9354": result}, tmp_path) == "sent"
-    assert pilot._deliver_once(mail, WEEK, {"9354": result}, tmp_path) == "already_sent"
+    assert pilot._deliver_once(mail, WEEK, results, tmp_path, operations=tmp_path) == "sent"
+    assert pilot._deliver_once(mail, WEEK, results, tmp_path, operations=tmp_path) == "already_sent"
     [(_, _, body, attachments)] = mail.sent
-    assert attachments == (evidence,)
-    assert result.workbook_url in body
-    assert "local copy" not in body
+    assert dict(attachments) == {
+        richmond_archive.name: richmond_archive.read_bytes(),
+        vb_archive.name: vb_archive.read_bytes(),
+        evidence.name: evidence.read_bytes(),
+    }
+    assert "Excel workbook attached" in body
+    assert "Dropbox" not in body
+    assert str(edited) not in body
+
+
+def test_workbook_changed_after_publication_holds_send(tmp_path):
+    mail = Mail()
+    richmond = pilot.StoreOutcome("PASS", "Verified.", result_id="richmond", workbook="original.xlsx")
+    archive = archive_workbook(tmp_path, "9354", "Richmond", richmond, b"published workbook")
+    archive.write_bytes(b"tampered workbook.")
+
+    with pytest.raises(ValueError, match="failed attachment verification"):
+        pilot._deliver_once(mail, WEEK, {"9354": richmond}, tmp_path, operations=tmp_path)
+
+    assert mail.sent == []
+    assert not (tmp_path / "delivery-aol-workbooks.json").exists()
 
 
 def test_uncertain_digest_is_not_sent_twice(tmp_path):
     mail = Mail(uncertain=True)
     outcomes = {"9354": pilot.StoreOutcome("WAITING", "Missing Darden Activity email.")}
     with pytest.raises(RuntimeError, match="Response unavailable"):
-        pilot._deliver_once(mail, WEEK, outcomes, tmp_path)
+        pilot._deliver_once(mail, WEEK, outcomes, tmp_path, operations=tmp_path)
 
-    assert pilot._deliver_once(mail, WEEK, outcomes, tmp_path) == "held_prior_send_uncertain"
+    assert pilot._deliver_once(mail, WEEK, outcomes, tmp_path, operations=tmp_path) == "held_prior_send_uncertain"
     assert len(mail.sent) == 1
 
 
-def test_aol_delivery_has_a_separate_receipt_from_the_earlier_gmail_destination(tmp_path):
-    prior_delivery = tmp_path / "delivery.json"
-    prior_delivery.write_text('{"state": "sent", "message_id": "old-gmail-delivery"}', encoding="utf-8")
+def test_workbook_delivery_has_a_separate_receipt_from_the_earlier_link_digest(tmp_path):
+    prior_delivery = tmp_path / "delivery-aol.json"
+    prior_delivery.write_text('{"state": "sent", "message_id": "old-aol-link-delivery"}', encoding="utf-8")
     mail = Mail()
     result = {"9354": pilot.StoreOutcome("PASS", "Verified report.")}
 
-    assert pilot._deliver_once(mail, WEEK, result, tmp_path) == "sent"
-    assert mail.sent[0][0] == "gift-card-weekly-aol-2026-12-20"
-    assert (tmp_path / "delivery-aol.json").is_file()
-    assert json.loads(prior_delivery.read_text(encoding="utf-8"))["message_id"] == "old-gmail-delivery"
+    assert pilot._deliver_once(mail, WEEK, result, tmp_path, operations=tmp_path) == "sent"
+    assert mail.sent[0][0] == "gift-card-weekly-aol-workbooks-2026-12-20"
+    assert (tmp_path / "delivery-aol-workbooks.json").is_file()
+    assert json.loads(prior_delivery.read_text(encoding="utf-8"))["message_id"] == "old-aol-link-delivery"
 
 
 def test_confirmed_closures_are_bound_to_the_recorded_week_and_store(tmp_path):

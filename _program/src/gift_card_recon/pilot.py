@@ -10,16 +10,17 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import quote
 
 from gift_card_recon.auto_run import parse_expected_week_end, run_weekly_reconciliations
 from gift_card_recon.business_identity import activity_identity
 from gift_card_recon.coordinator import assess_weekly_readiness
 from gift_card_recon.pilot_evidence import write_darden_variance_package, write_prepared_darden_variance_package
-from gift_card_recon.pilot_mail import open_pilot_mail
+from gift_card_recon.pilot_mail import MAX_DELIVERY_BYTES, open_pilot_mail
 from gift_card_recon.publication import writer_lock
 from gift_card_recon.store_config import STORE_CONFIGS, get_operations_store_config
-from gift_card_recon.weekly_service import _prepare_activity_evidence, iso_week_period, prepare_weekly_reconciliation
+from gift_card_recon.weekly_service import (
+    _package_artifact_path, _prepare_activity_evidence, iso_week_period, prepare_weekly_reconciliation,
+)
 
 
 @dataclass
@@ -28,7 +29,6 @@ class StoreOutcome:
     message: str
     result_id: str | None = None
     workbook: str | None = None
-    workbook_url: str | None = None
     evidence: list[str] = field(default_factory=list)
     mail_read_errors: int = 0
     evidence_error: bool = False
@@ -86,14 +86,6 @@ def _confirmed_closed_dates(week_root: Path, week: date) -> dict[str, frozenset[
             raise ValueError("A confirmed store and closure date may be recorded only once.")
         dates.add(closed)
     return {store: frozenset(dates) for store, dates in result.items()}
-
-
-def _private_dropbox_link(workbook: Path, dropbox: Path) -> str | None:
-    try:
-        relative = workbook.resolve().relative_to(dropbox.resolve())
-    except ValueError:
-        return None
-    return f"https://www.dropbox.com/home/{quote(relative.parent.as_posix())}?preview={quote(relative.name)}"
 
 
 def _activity_filename(store: str, week: date) -> str:
@@ -216,7 +208,6 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
             outcome.message = " ".join(readiness.reasons) or "Report verified in the weekly archive."
             outcome.result_id = report.result_id
             outcome.workbook = str(report.output_path)
-            outcome.workbook_url = _private_dropbox_link(report.output_path, dropbox)
             package = write_darden_variance_package(
                 store=store, period=period, result_id=report.result_id, archive_path=archive_path,
                 output_dir=root / "evidence" / store / report.result_id,
@@ -235,9 +226,33 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
     return outcomes
 
 
-def _deliver_once(mail, week: date, outcomes: dict[str, StoreOutcome], week_root: Path) -> str:
-    receipt = week_root / "delivery-aol.json"
-    key = f"gift-card-weekly-aol-{week.isoformat()}"
+def _snapshot_workbook(operations: Path, week: date, store: str, outcome: StoreOutcome, scratch: Path) -> Path:
+    period = iso_week_period(week)
+    archive = (operations / "04 Archive" / "Weekly Reconciliation" / f"{store} {STORE_CONFIGS[store].location_name}"
+               / str(week.isocalendar().year) / period)
+    manifest = json.loads((archive / "weekly_manifest.json").read_text(encoding="utf-8"))
+    expected = (store, period, week.isoformat(), outcome.result_id, outcome.status)
+    if not outcome.result_id or (manifest["store"], manifest["period"], manifest["week"]["end"],
+                                 manifest["result_id"], manifest["status"]) != expected:
+        raise ValueError(f"The workbook archive does not match the published result for store {store}.")
+    record = manifest["artifacts"]["archived_workbook"]
+    source = _package_artifact_path(archive, record, "archived_workbook")
+    name = f"Gift_Card_Reconciliation_{store}_{period}.xlsx"
+    size = record["size_bytes"]
+    if source.name != name or not isinstance(size, int) or not 0 < size <= MAX_DELIVERY_BYTES:
+        raise ValueError(f"The archived workbook is not an eligible attachment for store {store}.")
+    with source.open("rb") as stream:
+        content = stream.read(size + 1)
+    if len(content) != size or sha256(content).hexdigest() != record["sha256"]:
+        raise ValueError(f"The archived workbook failed attachment verification for store {store}.")
+    destination = scratch / name
+    destination.write_bytes(content)
+    return destination
+
+
+def _deliver_once(mail, week: date, outcomes: dict[str, StoreOutcome], week_root: Path, *, operations: Path) -> str:
+    receipt = week_root / "delivery-aol-workbooks.json"
+    key = f"gift-card-weekly-aol-workbooks-{week.isoformat()}"
     existing = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else None
     if existing and existing.get("state") == "sent":
         return "already_sent"
@@ -248,23 +263,28 @@ def _deliver_once(mail, week: date, outcomes: dict[str, StoreOutcome], week_root
     if existing:
         return "held_prior_send_uncertain"
 
-    lines = [f"Gift Card Reconciliation for the week ending {week.isoformat()}", ""]
-    deliverables = []
-    for store, outcome in sorted(outcomes.items()):
-        lines.append(f"{store} {STORE_CONFIGS[store].location_name}: {outcome.status}")
-        lines.append(outcome.message)
-        if outcome.workbook:
-            lines.append(f"Dropbox workbook: {outcome.workbook_url or outcome.workbook}")
-        if outcome.evidence:
-            deliverables.append(Path(outcome.evidence[0]))
-            lines.append("A redacted evidence summary is attached for review before forwarding to Darden.")
-        if outcome.mail_read_errors:
-            lines.append(f"Could not confirm read status for {outcome.mail_read_errors} accepted source message(s).")
-        lines.append("")
+    with tempfile.TemporaryDirectory(prefix="mail-attachments-", dir=week_root) as temporary:
+        lines = [f"Gift Card Reconciliation for the week ending {week.isoformat()}", ""]
+        deliverables = []
+        for store, outcome in sorted(outcomes.items()):
+            lines.append(f"{store} {STORE_CONFIGS[store].location_name}: {outcome.status}")
+            lines.append(outcome.message)
+            if outcome.workbook:
+                workbook = _snapshot_workbook(operations, week, store, outcome, Path(temporary))
+                deliverables.append(workbook)
+                lines.append(f"Excel workbook attached: {workbook.name}")
+            if outcome.evidence:
+                deliverables.append(Path(outcome.evidence[0]))
+                lines.append("A redacted evidence summary is attached for review before forwarding to Darden.")
+            if outcome.mail_read_errors:
+                lines.append(f"Could not confirm read status for {outcome.mail_read_errors} accepted source message(s).")
+            lines.append("")
 
-    _write_json(receipt, {"state": "pending_confirmation", "delivery_key": key})
-    message_id = mail.send_delivery(key, f"Gift Card Reconciliation | Week ending {week.isoformat()}",
-                                   "\n".join(lines), attachments=tuple(deliverables))
+        if sum(path.stat().st_size for path in deliverables) > MAX_DELIVERY_BYTES:
+            raise ValueError("The verified weekly attachments exceed the email size limit.")
+        _write_json(receipt, {"state": "pending_confirmation", "delivery_key": key})
+        message_id = mail.send_delivery(key, f"Gift Card Reconciliation | Week ending {week.isoformat()}",
+                                       "\n".join(lines), attachments=tuple(deliverables))
     if not message_id:
         raise RuntimeError("Gmail did not confirm delivery. Reconcile Sent before retrying.")
     _write_json(receipt, {"state": "sent", "message_id": message_id})
@@ -326,8 +346,9 @@ def main(argv: list[str] | None = None) -> int:
             _write_json(status_file, record)
         elif args.deliver:
             try:
-                record["delivery"] = _deliver_once(mail, args.week_ending, outcomes, week_root)
-            except (OSError, RuntimeError, ValueError) as exc:
+                record["delivery"] = _deliver_once(mail, args.week_ending, outcomes, week_root,
+                                                   operations=args.operations_root)
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
                 record["delivery"] = "failed_or_unconfirmed"
                 record["delivery_error"] = str(exc)
             _write_json(status_file, record)
