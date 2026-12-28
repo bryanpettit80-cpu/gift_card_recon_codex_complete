@@ -72,6 +72,8 @@ class WeeklyDuplicate:
     quarantined_path: Path
     output_path: Path
     message: str
+    archive_path: Path
+    status: str
     input_set_id: str = ""
     result_id: str = ""
 
@@ -99,12 +101,14 @@ def prepare_weekly_reconciliation(
     store: str,
     activity_path: Path,
     config: StoreConfig,
+    expected_week_end: date | None = None,
 ) -> WeeklyPreparation:
     """Parse and validate one week, then derive all controls from live Micros evidence."""
 
     activity, activity_evidence, activity_source = _prepare_activity_evidence(
         store=store,
         activity_path=activity_path,
+        expected_week_end=expected_week_end,
     )
     return _prepare_weekly_from_activity(
         store=store,
@@ -119,6 +123,7 @@ def _prepare_activity_evidence(
     *,
     store: str,
     activity_path: Path,
+    expected_week_end: date | None = None,
 ) -> tuple[ActivityFileData, ActivityEvidence, SourceFingerprint]:
     """Validate the Activity report without touching the live Micros export."""
 
@@ -131,6 +136,11 @@ def _prepare_activity_evidence(
         raise ParseError(
             f"{activity_path.name} covers {activity.report_begin.isoformat()} through "
             f"{activity.report_end.isoformat()}; expected an exact Monday-Sunday week."
+        )
+    if expected_week_end is not None and activity.report_end != expected_week_end:
+        raise ParseError(
+            f"{activity_path.name} ends {activity.report_end.isoformat()}; "
+            f"expected the week ending {expected_week_end.isoformat()}."
         )
     activity_evidence = validate_activity_evidence(
         [activity],
@@ -231,6 +241,7 @@ def publish_weekly_reconciliation(
     *, store: str, activity_path: Path, config: StoreConfig, output_path: Path,
     archive_root: Path, monthly_close_root: Path, review_root: Path,
     correction_token: str | None = None,
+    expected_week_end: date | None = None,
 ) -> WeeklyPublication | WeeklyDuplicate:
     """Validate under the workspace writer lock and recover before changing files."""
     support = support_root_for(archive_root)
@@ -240,6 +251,7 @@ def publish_weekly_reconciliation(
             store=store, activity_path=activity_path, config=config, output_path=output_path,
             archive_root=archive_root, monthly_close_root=monthly_close_root,
             review_root=review_root, correction_token=correction_token, support=support,
+            expected_week_end=expected_week_end,
         )
         if recovery and isinstance(result, WeeklyPublication):
             result = replace(result, recovery_action=" ".join(recovery))
@@ -306,10 +318,12 @@ def _weekly_totals(prepared: WeeklyPreparation) -> dict[str, str]:
 def _publish_weekly_reconciliation(
     *, store: str, activity_path: Path, config: StoreConfig, output_path: Path,
     archive_root: Path, monthly_close_root: Path, review_root: Path,
-    correction_token: str | None, support: Path,
+    correction_token: str | None, support: Path, expected_week_end: date | None = None,
 ) -> WeeklyPublication | WeeklyDuplicate:
     activity_path, output_path = Path(activity_path), Path(output_path)
-    activity, activity_evidence, activity_source = _prepare_activity_evidence(store=store, activity_path=activity_path)
+    activity, activity_evidence, activity_source = _prepare_activity_evidence(
+        store=store, activity_path=activity_path, expected_week_end=expected_week_end,
+    )
     assert activity.report_begin is not None and activity.report_end is not None
     period = iso_week_period(activity.report_end)
     store_folder = f"{config.store} {config.location_name}"
@@ -334,7 +348,8 @@ def _publish_weekly_reconciliation(
         live_available = historical_controls_available(config, activity) if unchanged_activity else True
         if unchanged_activity and not live_available:
             return _quarantine_duplicate(activity_source, store, period, activity.report_end,
-                                         output_path, review_root, support, previous_input_id, previous_id)
+                                         output_path, review_root, support, previous_input_id, previous_id,
+                                         archive_path=package_path, status=previous_manifest["status"])
     prepared = _prepare_weekly_from_activity(
         store=store, config=config, activity=activity, activity_evidence=activity_evidence,
         activity_source=activity_source,
@@ -345,7 +360,8 @@ def _publish_weekly_reconciliation(
     if previous_manifest is not None:
         if input_id == previous_input_id:
             return _quarantine_duplicate(activity_source, store, period, activity.report_end,
-                                         output_path, review_root, support, input_id, previous_id)
+                                         output_path, review_root, support, input_id, previous_id,
+                                         archive_path=package_path, status=previous_manifest["status"])
         changes = {name: f"{previous_manifest['totals'].get(name)} -> {value}"
                    for name, value in _weekly_totals(prepared).items()
                    if previous_manifest['totals'].get(name) != value}
@@ -494,7 +510,10 @@ def _publish_weekly_reconciliation(
         raise ParseError(f"Weekly publication failed while {phase}: {exc}." + detail) from exc
 
 
-def _quarantine_duplicate(source, store, period, period_end, output_path, review_root, support, input_id, result_id):
+def _quarantine_duplicate(
+    source, store, period, period_end, output_path, review_root, support, input_id, result_id,
+    *, archive_path: Path, status: str,
+) -> WeeklyDuplicate:
     quarantine_dir = Path(review_root) / "duplicate-inputs" / store / period
     quarantine_dir.mkdir(parents=True, exist_ok=True)
     quarantine = quarantine_dir / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}-{source.path.name}"
@@ -511,7 +530,7 @@ def _quarantine_duplicate(source, store, period, period_end, output_path, review
         staged.unlink(missing_ok=True)
     return WeeklyDuplicate(period=period, period_end=period_end, quarantined_path=quarantine,
         output_path=output_path, message=f"No change; preserved duplicate input at {quarantine}. " + " ".join(warnings),
-        input_set_id=input_id, result_id=result_id)
+        archive_path=archive_path, status=status, input_set_id=input_id, result_id=result_id)
 
 
 def restore_weekly_revision(

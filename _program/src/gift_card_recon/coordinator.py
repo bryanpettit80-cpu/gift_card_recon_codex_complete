@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -128,7 +129,8 @@ def _monthly_live_sources(*, store: str, fiscal, input_root: Path, intended_inpu
 
 def assess_weekly_readiness(*, operations_root: Path, input_root: Path | None = None,
                             stores: Sequence[str] | None = None, dropbox_root: Path | None = None,
-                            archive_root: Path | None = None, output_root: Path | None = None) -> list[ReadinessResult]:
+                            archive_root: Path | None = None, output_root: Path | None = None,
+                            expected_week_end: date | None = None) -> list[ReadinessResult]:
     from gift_card_recon.weekly_service import (_load_existing_package, _prepare_activity_evidence,
         _prepare_weekly_from_activity, _weekly_input_id, _weekly_totals, historical_controls_available,
         iso_week_period, weekly_preparation_identity)
@@ -139,27 +141,30 @@ def assess_weekly_readiness(*, operations_root: Path, input_root: Path | None = 
     output_root = Path(output_root) if output_root is not None else operations_root / "03 Finished Reports" / "Weekly"
     wanted = {str(store) for store in stores} if stores else set(STORE_CONFIGS)
     found, issues = weekly_input_inventory(input_root, wanted)
-    results = [_result("weekly", store, None, reasons=[message], recovery_action="resolve_input")
+    expected_period = iso_week_period(expected_week_end) if expected_week_end is not None else None
+    results = [_result("weekly", store, expected_period, reasons=[message], recovery_action="resolve_input")
                for store, message in issues]
     recovery = _pending_recovery(archive_root)
     for store, folder in found:
-        period = None
+        period = expected_period
         try:
             if recovery:
-                results.append(_result("weekly", store, None, reasons=recovery, recovery_action="run_recovery"))
+                results.append(_result("weekly", store, period, reasons=recovery, recovery_action="run_recovery"))
                 continue
             activity_dir = folder if folder.name.casefold() == "activity" else folder / "activity"
             if not activity_dir.is_dir():
                 raise ParseError(f"Required Activity folder is missing: {activity_dir}.")
             paths = _activity_paths(activity_dir)
             if not paths:
-                results.append(_result("weekly", store, None, disposition="NO_INPUT",
+                results.append(_result("weekly", store, period, disposition="NO_INPUT",
                                        reasons=["No Activity report is waiting."], recovery_action="supply_activity"))
                 continue
             if len(paths) != 1:
                 raise ParseError(f"Expected exactly one weekly Activity report; found {len(paths)}.")
             config = get_operations_store_config(store, operations_root=operations_root, dropbox_root=dropbox_root)
-            activity, activity_evidence, source = _prepare_activity_evidence(store=store, activity_path=paths[0])
+            activity, activity_evidence, source = _prepare_activity_evidence(
+                store=store, activity_path=paths[0], expected_week_end=expected_week_end,
+            )
             period = iso_week_period(activity.report_end)
             store_folder = f"{store} {config.location_name}"
             year = str(activity.report_end.isocalendar().year)

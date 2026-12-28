@@ -22,6 +22,9 @@ from gift_card_recon.weekly_service import (
 )
 
 
+_BLOCKED_STATUSES = {"missing", "skipped", "correction-required"}
+
+
 @dataclass(frozen=True)
 class AutoRunReport:
     store: str
@@ -54,6 +57,7 @@ def run_weekly_reconciliations(
     operations_root: Path | None = None,
     dropbox_root: Path | None = None,
     approved_corrections: Mapping[str, str] | None = None,
+    expected_week_end: date | None = None,
 ) -> list[AutoRunReport]:
     """Run every discovered store independently; one blocked store never hides another."""
 
@@ -77,10 +81,19 @@ def run_weekly_reconciliations(
         else operations_root / "_automation_runs" / "review"
     )
     wanted_stores = {str(store).strip() for store in stores or [] if str(store).strip()}
+    period = None
+    if expected_week_end is not None:
+        if expected_week_end.weekday() != 6:
+            raise ValueError("The expected week-ending date must be a Sunday.")
+        wanted_stores = wanted_stores or set(STORE_CONFIGS)
+        period = iso_week_period(expected_week_end)
 
     reports: list[AutoRunReport] = []
     input_dirs, issues = weekly_input_inventory(input_root, wanted_stores)
-    reports.extend(AutoRunReport(store, input_root, "skipped", message) for store, message in issues)
+    reports.extend(
+        AutoRunReport(store, input_root, "skipped", message, period=period, period_end=expected_week_end)
+        for store, message in issues
+    )
     for store, input_dir in input_dirs:
         config = get_operations_store_config(
             store,
@@ -97,6 +110,7 @@ def run_weekly_reconciliations(
                 review_root=review_root,
                 config=config,
                 correction_token=(approved_corrections or {}).get(store),
+                expected_week_end=expected_week_end,
             )
         )
     run_id = uuid.uuid4().hex
@@ -162,16 +176,28 @@ def _run_one_weekly(
     review_root: Path,
     config: StoreConfig,
     correction_token: str | None = None,
+    expected_week_end: date | None = None,
 ) -> AutoRunReport:
+    period_end = expected_week_end
+    period = iso_week_period(period_end) if period_end is not None else None
     activity_dir = input_dir if input_dir.name.casefold() == "activity" else input_dir / "activity"
     if not activity_dir.is_dir():
-        return AutoRunReport(store, input_dir, "skipped", f"Required Activity folder is missing: {activity_dir}.")
+        return AutoRunReport(
+            store, input_dir, "skipped", f"Required Activity folder is missing: {activity_dir}.",
+            period=period, period_end=period_end,
+        )
     try:
         activity_paths = _activity_paths(activity_dir)
     except OSError as exc:
-        return AutoRunReport(store, input_dir, "skipped", f"Could not read Activity folder {activity_dir}: {exc}")
+        return AutoRunReport(
+            store, input_dir, "skipped", f"Could not read Activity folder {activity_dir}: {exc}",
+            period=period, period_end=period_end,
+        )
     if not activity_paths:
-        return AutoRunReport(store, input_dir, "no-op", f"No Activity report is waiting in {activity_dir}.")
+        return AutoRunReport(
+            store, input_dir, "missing" if expected_week_end is not None else "no-op",
+            f"No Activity report is waiting in {activity_dir}.", period=period, period_end=period_end,
+        )
     if len(activity_paths) != 1:
         file_list = "\n".join(f"  - {path.name}" for path in activity_paths)
         return AutoRunReport(
@@ -180,26 +206,27 @@ def _run_one_weekly(
             "skipped",
             f"Expected exactly one weekly Gift Card Activity file in {activity_dir}. "
             f"Found {len(activity_paths)}.\n{file_list}",
+            period=period,
+            period_end=period_end,
         )
 
     activity_path = activity_paths[0]
-    period = None
-    period_end = None
     try:
-        # Parse once to establish the canonical destination; the service repeats strict
-        # validation before any output is written.
-        from gift_card_recon.parsers import parse_activity_file
+        if period_end is None:
+            # The manual runner infers the destination from the workbook. An exact-week run
+            # can choose it directly and leave the only workbook read to the locked service.
+            from gift_card_recon.parsers import parse_activity_file
 
-        activity = parse_activity_file(activity_path)
-        if activity.report_end is None:
-            raise ParseError(f"Could not determine the week-ending date from {activity_path.name}.")
-        period = iso_week_period(activity.report_end)
-        period_end = activity.report_end
+            activity = parse_activity_file(activity_path)
+            if activity.report_end is None:
+                raise ParseError(f"Could not determine the week-ending date from {activity_path.name}.")
+            period_end = activity.report_end
+            period = iso_week_period(period_end)
         store_folder = _store_folder_label(config)
         output_path = (
             output_dir
             / store_folder
-            / str(activity.report_end.isocalendar().year)
+            / str(period_end.isocalendar().year)
             / f"Gift_Card_Reconciliation_{store}_{period}.xlsx"
         )
         published = publish_weekly_reconciliation(
@@ -210,7 +237,8 @@ def _run_one_weekly(
             archive_root=archive_root,
             monthly_close_root=monthly_close_root,
             review_root=review_root,
-            **({"correction_token": correction_token} if correction_token is not None else {}),
+            correction_token=correction_token,
+            expected_week_end=expected_week_end,
         )
         if isinstance(published, WeeklyDuplicate):
             return AutoRunReport(
@@ -221,8 +249,10 @@ def _run_one_weekly(
                 period=published.period,
                 period_end=published.period_end,
                 output_path=published.output_path,
+                close_status=published.status if expected_week_end is not None else None,
                 input_set_id=getattr(published, "input_set_id", None),
                 result_id=getattr(published, "result_id", None),
+                archive_path=published.archive_path if expected_week_end is not None else None,
             )
         assert isinstance(published, WeeklyPublication)
         return AutoRunReport(
@@ -255,6 +285,17 @@ def _store_folder_label(config: StoreConfig) -> str:
 
 def _activity_paths(activity_dir: Path) -> list[Path]:
     return spreadsheet_paths(activity_dir)
+
+
+def parse_expected_week_end(value: str) -> date:
+    message = "The expected week-ending date must be a Sunday in YYYY-MM-DD format."
+    try:
+        week_end = date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    if value != week_end.isoformat() or week_end.weekday() != 6:
+        raise argparse.ArgumentTypeError(message)
+    return week_end
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,12 +337,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Runtime review folder, including duplicate-input quarantine.",
     )
     parser.add_argument("--store", action="append", default=None, help="Optional store number to run. Can be repeated.")
+    parser.add_argument(
+        "--expected-week-end", type=parse_expected_week_end, metavar="YYYY-MM-DD",
+        help="Require this Sunday week-ending date and report missing stores as incomplete.",
+    )
     parser.add_argument("--approve-correction", action="append", default=[], metavar="STORE=TOKEN",
                         help="Approve the exact correction token shown by a previous run.")
     parser.add_argument("--restore-revision", action="append", default=[], metavar="STORE=PERIOD/REVISION",
                         help="Inspect or restore a retained weekly revision; replacement needs its exact correction token.")
     parser.add_argument("--json", action="store_true", help="Print structured execution results.")
     args = parser.parse_args(argv)
+    if args.expected_week_end is not None:
+        if args.restore_revision:
+            parser.error("--expected-week-end is for incoming Activity reports, not revision restores")
+        unknown_stores = set(args.store or ()) - set(STORE_CONFIGS)
+        if unknown_stores:
+            parser.error("--expected-week-end requires configured stores: " + ", ".join(sorted(unknown_stores)))
     corrections: dict[str, str] = {}
     for item in args.approve_correction:
         store, separator, token = item.partition("=")
@@ -361,12 +412,13 @@ def main(argv: list[str] | None = None) -> int:
             archive_root=_rooted(operations_root, args.archive_root),
             review_root=_rooted(operations_root, args.review_root),
             approved_corrections=corrections,
+            expected_week_end=args.expected_week_end,
         )
     if args.json:
         import json
         from dataclasses import asdict
         print(json.dumps([asdict(report) for report in reports], default=str, sort_keys=True))
-        return int(not reports or any(report.status in {"skipped", "correction-required"} for report in reports))
+        return int(not reports or any(report.status in _BLOCKED_STATUSES for report in reports))
     if not reports:
         print("No weekly store inboxes found.")
         return 1
@@ -381,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- Store {report.store}{period}{ending}: {report.status}{close_status} - {report.message}")
         if report.status in {"created", "restored"}:
             created += 1
-        elif report.status in {"skipped", "correction-required"}:
+        elif report.status in _BLOCKED_STATUSES:
             blocked += 1
 
     if blocked:

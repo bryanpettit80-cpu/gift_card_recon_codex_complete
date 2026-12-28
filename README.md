@@ -86,6 +86,8 @@ The Python environment, package cache, compiled Python cache, and temporary extr
 
 ## Automatic Weekly POS Controls
 
+The optional [Monday Gift Card pilot](docs/monday-pilot.md) connects the weekly runner to Darden Activity mail, scheduled readiness checks, and owner-only delivery.
+
 The normal weekly runner reads `DLYSYSTT.TXT` and `TENDER_DETAIL.TXT` from each store's configured external Micros export. It requires one correct-store Monday-Sunday Activity report, exact weekly POS coverage, valid money fields, and matching tender evidence. A scheduled Monday may be absent only when Activity, POS, and tender evidence for that day are all zero. Missing values are never replaced with Activity totals.
 
 A completed store/week is retained under `04 Archive\Weekly Reconciliation` with the original Activity report, a compact seven-day POS/tender CSV, a preserved copy of the published workbook, and `weekly_manifest.json` containing sizes and SHA-256 hashes. Semantically unchanged reruns do not publish again. Changed records or controls produce a correction preview and require its exact replacement token; the previous result is retained as a numbered revision.

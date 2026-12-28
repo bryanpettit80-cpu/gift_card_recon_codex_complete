@@ -1,0 +1,165 @@
+import base64
+import hashlib
+import subprocess
+from datetime import date
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from gift_card_recon import pilot_mail as mail
+
+
+PERIOD = date(2026, 12, 27)
+ADDRESS = "owner@example.com"
+ACTIVITY = mail.OLE_HEADER + b"synthetic workbook"
+SUBJECT = "Gift Card Activity For Restaurant Number 9354 for 12/21/2026 - 12/27/2026"
+FILENAME = "12.27.2026 9354 Gift Card Activity.xls"
+
+
+def activity_message(*, sender="RPA Bot <rpabot@darden.com>", subject=SUBJECT, filename=FILENAME):
+    return {
+        "id": "mail1", "labelIds": ["INBOX", "UNREAD"],
+        "payload": {
+            "headers": [{"name": "Subject", "value": subject}, {"name": "From", "value": sender}],
+            "parts": [{"filename": filename, "partId": "1",
+                       "body": {"size": len(ACTIVITY), "attachmentId": "attachment1"}}],
+        },
+    }
+
+
+@pytest.mark.parametrize("wrong", [
+    {"sender": "RPA Bot <rpabot@example.com>"},
+    {"sender": "RPA Bot <rpabot@darden.com>, Other <other@example.com>"},
+    {"subject": "Re: " + SUBJECT},
+    {"subject": SUBJECT.replace("9354", "9355")},
+    {"subject": SUBJECT.replace("12/27", "12/20")},
+])
+def test_exact_source_headers_required_before_attachment_download(wrong):
+    service = MagicMock()
+    messages = service.users().messages()
+    messages.get.return_value.execute.return_value = activity_message(**wrong)
+
+    assert mail._get_activity(service, "mail1", "9354", PERIOD) is None
+    messages.attachments.assert_not_called()
+
+
+def test_source_search_checks_identity_and_pagination():
+    service = MagicMock()
+    messages = service.users().messages()
+    messages.list.return_value.execute.side_effect = [
+        {"messages": [{"id": "mail1"}], "nextPageToken": "next"},
+        {"messages": [{"id": "mail1"}]},
+    ]
+    messages.get.return_value.execute.return_value = activity_message()
+    get_attachment = messages.attachments().get
+    get_attachment.return_value.execute.return_value = {"data": mail._encode(ACTIVITY)}
+
+    assert mail._find_activity(service, "9354", PERIOD) == [{
+        "message_id": "mail1", "attachment_id": "part:1", "filename": FILENAME,
+        "content": mail._encode(ACTIVITY), "unread": True,
+    }]
+    get_attachment.assert_called_once_with(userId="me", messageId="mail1", id="attachment1")
+    assert SUBJECT in messages.list.call_args.kwargs["q"]
+    assert FILENAME in messages.list.call_args.kwargs["q"]
+    assert messages.list.call_args.kwargs["pageToken"] == "next"
+
+
+def test_persisted_attachment_identity_uses_part_across_rotating_gmail_tokens():
+    service = MagicMock()
+    messages = service.users().messages()
+    first = activity_message()
+    second = activity_message()
+    second["payload"]["parts"][0]["body"]["attachmentId"] = "new-token"
+    messages.get.return_value.execute.side_effect = [first, second]
+    messages.attachments().get.return_value.execute.return_value = {"data": mail._encode(ACTIVITY)}
+
+    a, _ = mail._get_activity(service, "mail1", "9354", PERIOD)
+    b, _ = mail._get_activity(service, "mail1", "9354", PERIOD)
+    assert a == b
+    assert messages.attachments().get.call_args.kwargs["id"] == "new-token"
+
+
+def test_wrong_attachment_filename_and_non_excel_bytes_are_rejected():
+    service = MagicMock()
+    messages = service.users().messages()
+    read_message = messages.get.return_value.execute
+    read_message.return_value = activity_message(filename="../" + FILENAME)
+    with pytest.raises(mail.PilotMailError, match="expected .xls"):
+        mail._get_activity(service, "mail1", "9354", PERIOD)
+
+    read_message.return_value = activity_message()
+    messages.attachments().get.return_value.execute.return_value = {"data": mail._encode(b"x" * len(ACTIVITY))}
+    with pytest.raises(mail.PilotMailError, match="intact Excel"):
+        mail._get_activity(service, "mail1", "9354", PERIOD)
+
+
+def test_dry_run_transport_cannot_mutate_mail(monkeypatch):
+    client = mail.GiftCardPilotMail(Path("not-accessed.exe"))
+    request = MagicMock()
+    monkeypatch.setattr(client, "_request", request)
+    attachment = mail.MailAttachment("9354", PERIOD, "mail1", "att1", FILENAME, ACTIVITY, True)
+
+    with pytest.raises(mail.PilotMailError, match="cannot mark"):
+        client.mark_read(attachment)
+    with pytest.raises(mail.PilotMailError, match="cannot send"):
+        client.send_delivery("weekly-9354", SUBJECT, "body")
+    request.assert_not_called()
+
+
+def test_mark_read_accepts_only_unread_candidate_and_submits_exact_hash(monkeypatch):
+    client = mail.GiftCardPilotMail(Path("not-accessed.exe"), allow_mark_read=True)
+    request = MagicMock()
+    monkeypatch.setattr(client, "_request", request)
+    client.mark_read(mail.MailAttachment("9354", PERIOD, "read", "att0", FILENAME, ACTIVITY, False))
+    client.mark_read(mail.MailAttachment("9354", PERIOD, "unread", "att1", FILENAME, ACTIVITY, True))
+
+    request.assert_called_once_with("mark_read", store="9354", period="2026-12-27", message_id="unread",
+                                    attachment_id="att1", digest=hashlib.sha256(ACTIVITY).hexdigest())
+
+
+def test_sender_has_one_verified_recipient_and_will_not_replay():
+    service = MagicMock()
+    messages = service.users().messages()
+    messages.list.return_value.execute.return_value = {}
+    messages.send.return_value.execute.return_value = {"id": "sent-id"}
+    files = [{"name": "summary.html", "content": mail._encode(b"<p>Synthetic report</p>")}]
+
+    assert mail._send_delivery(service, ADDRESS, "run-1", "Gift Card summary", "Report attached", files) == "sent-id"
+    sent = messages.send.call_args.kwargs
+    wire_message = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent["body"]["raw"]))
+    assert sent["userId"] == "me"
+    assert wire_message["From"] == wire_message["To"] == ADDRESS
+    assert wire_message["Cc"] is None and wire_message["Bcc"] is None
+    assert wire_message["Message-ID"] == mail._delivery_identity("run-1", ADDRESS)[0]
+    assert next(wire_message.iter_attachments()).get_filename() == "summary.html"
+    messages.send.return_value.execute.assert_called_once_with(num_retries=0)
+
+
+def test_verified_sent_item_suppresses_duplicate_send():
+    service = MagicMock()
+    messages = service.users().messages()
+    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS)
+    messages.list.return_value.execute.return_value = {"messages": [{"id": "sent-id"}]}
+    messages.get.return_value.execute.return_value = {
+        "id": "sent-id", "labelIds": ["SENT"],
+        "payload": {"headers": [{"name": k, "value": v} for k, v in {
+            "From": ADDRESS, "To": ADDRESS, "Message-ID": rfc_id, "X-Gift-Card-Delivery-Key": digest,
+        }.items()]},
+    }
+
+    assert mail._send_delivery(service, ADDRESS, "run-1", "Gift Card summary", "Report attached", []) == "sent-id"
+    messages.send.assert_not_called()
+
+
+def test_bridge_timeout_does_not_return_provider_output(monkeypatch):
+    client = mail.GiftCardPilotMail(Path("not-accessed.exe"))
+    run = MagicMock(side_effect=subprocess.TimeoutExpired(["untrusted"], 10, output="sensitive body"))
+    monkeypatch.setattr(mail.subprocess, "run", run)
+
+    with pytest.raises(mail.PilotMailError, match="did not return a verified response") as error:
+        client.find_delivery("run-1")
+    assert "sensitive body" not in str(error.value)
+    assert run.call_args.args[0][1:3] == ["-I", "-B"]
