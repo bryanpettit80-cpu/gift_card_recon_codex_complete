@@ -31,6 +31,7 @@ class MicrosEvidence:
     daily_tender_magnitude: Mapping[date, Decimal]
     tender_observed_dates: frozenset[date]
     accepted_closed_dates: tuple[date, ...]
+    accepted_confirmed_closed_dates: tuple[date, ...] = ()
 
     @property
     def daily_pos_by_date(self) -> Mapping[date, MicrosDailyPosControl]:
@@ -153,8 +154,10 @@ def load_micros_evidence(
     pos_by_date = {row.business_date: row for row in daily_pos}
     activity_by_date = activity_evidence.daily_activity_magnitude
     accepted_closed_dates: list[date] = []
+    accepted_confirmed_closed_dates: list[date] = []
     coverage_errors: list[str] = []
     for business_date in _date_range(period_start, period_end):
+        scheduled_closed_day = business_date.weekday() in config.scheduled_closed_weekdays
         if business_date in pos_by_date:
             if business_date not in tender_observed_dates:
                 pos_row = pos_by_date[business_date]
@@ -162,7 +165,7 @@ def load_micros_evidence(
                     activity_by_date.get(business_date, Decimal("0.00"))
                 )
                 scheduled_zero_day = (
-                    business_date.weekday() in config.scheduled_closed_weekdays
+                    scheduled_closed_day
                     and pos_row.pos_gift_card_issue == Decimal("0.00")
                     and pos_row.pos_gift_card_payment == Decimal("0.00")
                     and activity_total == Decimal("0.00")
@@ -178,12 +181,14 @@ def load_micros_evidence(
             daily_tender_magnitude.get(business_date, Decimal("0.00"))
         )
         if (
-            business_date.weekday() in config.scheduled_closed_weekdays
+            (scheduled_closed_day or business_date in config.confirmed_closed_dates)
             and activity_total == Decimal("0.00")
             and tender_total == Decimal("0.00")
             and tender_magnitude == Decimal("0.00")
         ):
             accepted_closed_dates.append(business_date)
+            if not scheduled_closed_day:
+                accepted_confirmed_closed_dates.append(business_date)
             continue
         coverage_errors.append(
             f"{business_date.isoformat()} is missing from {system_path.name} "
@@ -211,6 +216,7 @@ def load_micros_evidence(
             key for key in tender_observed_dates if period_start <= key <= period_end
         ),
         accepted_closed_dates=tuple(accepted_closed_dates),
+        accepted_confirmed_closed_dates=tuple(accepted_confirmed_closed_dates),
     )
 
 

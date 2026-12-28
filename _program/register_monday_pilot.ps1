@@ -26,8 +26,8 @@ if ($receipt.mode -ne "dry_run" -or $receipt.delivery -ne "disabled" -or
     (Resolve-Path -LiteralPath $DropboxRoot).Path -ne $receipt.dropbox_root) {
     throw "The dry run must verify Activity and MICROS for both stores in this operations workspace."
 }
-if ($EnableDelivery -and $receipt.delivery_access -ne "verified") {
-    throw "Run the dry-run delivery access check before enabling email."
+if ($EnableDelivery -and ($receipt.delivery_access -ne "verified" -or $receipt.delivery_destination -ne "aol")) {
+    throw "Run the AOL delivery access check in dry-run mode before enabling email."
 }
 
 $runAt = (Get-Date).Date.AddHours(12)

@@ -27,6 +27,7 @@ OLE_HEADER = bytes.fromhex("d0cf11e0a1b11ae1")
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_DELIVERY_BYTES = 16 * 1024 * 1024
 MAX_CANDIDATES = 20
+AOL_RECEIPT_UID_WINDOW = 1000
 DELIVERY_MIME_TYPES = {
     ".html": ("text", "html"),
     ".pdf": ("application", "pdf"),
@@ -76,11 +77,15 @@ class GiftCardPilotMail:
                           digest=hashlib.sha256(attachment.content).hexdigest())
 
     def validate_delivery(self) -> None:
-        """Verify mail authorization, mailbox identity and Sent lookup through reads."""
+        """Verify the Gmail sender, AOL destination and Sent lookup through reads."""
         self._request("validate_delivery")
 
     def find_delivery(self, delivery_key: str) -> str | None:
         return self._request("find_delivery", delivery_key=_validate_delivery_key(delivery_key))
+
+    def find_aol_delivery(self, delivery_key: str) -> bool:
+        """Check recent AOL Inbox headers without changing flags."""
+        return self._request("find_aol_delivery", delivery_key=_validate_delivery_key(delivery_key))
 
     def send_delivery(self, delivery_key: str, subject: str, body: str, attachments: Iterable[Path] = ()) -> str:
         if not self._allow_send:
@@ -248,19 +253,29 @@ def _profile(service: Any) -> str:
     return address.casefold()
 
 
+def _aol_recipient(config: dict) -> str:
+    address = config["aol"].get("email", "")
+    if (not isinstance(address, str) or not re.fullmatch(r"[A-Za-z0-9._+\-]+@aol\.com", address, re.IGNORECASE)
+            or config["aol"].get("imap_server", "").casefold() != "imap.aol.com"
+            or config["aol"].get("imap_port") != 993):
+        raise PilotMailError("The authorized AOL Inbox identity could not be verified.")
+    return address.casefold()
+
+
 def _validate_delivery_key(delivery_key: str) -> str:
     if not isinstance(delivery_key, str) or not 1 <= len(delivery_key) <= 1000:
         raise PilotMailError("The report delivery key is missing or invalid.")
     return delivery_key
 
 
-def _delivery_identity(delivery_key: str, address: str) -> tuple[str, str]:
-    digest = hashlib.sha256(_validate_delivery_key(delivery_key).encode()).hexdigest()
-    return f"<gift-card-pilot-{digest}@{address.split('@', 1)[1]}>", digest
+def _delivery_identity(delivery_key: str, sender: str, recipient: str) -> tuple[str, str]:
+    identity = json.dumps([_validate_delivery_key(delivery_key), sender.casefold(), recipient.casefold()])
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    return f"<gift-card-pilot-{digest}@{sender.split('@', 1)[1]}>", digest
 
 
-def _find_delivery(service: Any, address: str, delivery_key: str) -> str | None:
-    rfc_id, digest = _delivery_identity(delivery_key, address)
+def _find_delivery(service: Any, sender: str, recipient: str, delivery_key: str) -> str | None:
+    rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
     matches = []
     for message_id in _list_ids(service, f"in:sent rfc822msgid:{rfc_id}"):
         result = service.users().messages().get(
@@ -270,15 +285,49 @@ def _find_delivery(service: Any, address: str, delivery_key: str) -> str | None:
         headers = result.get("payload", {})
         if (result.get("id") == message_id and "SENT" in result.get("labelIds", ())
                 and _header(headers, "Message-ID") == rfc_id and _header(headers, "X-Gift-Card-Delivery-Key") == digest
-                and _has_one_address(_header(headers, "From"), address)
-                and _has_one_address(_header(headers, "To"), address)
-                and not _header(headers, "Cc") and not _header(headers, "Bcc")):
+                and _has_one_address(_header(headers, "From"), sender)
+                and _has_one_address(_header(headers, "To"), recipient)
+                and not any(entry["name"].casefold() in {"cc", "bcc"} for entry in headers.get("headers", ()))):
             matches.append(message_id)
         else:
             raise PilotMailError("The Sent item for this delivery key could not be verified.")
     if len(matches) > 1:
         raise PilotMailError("More than one Sent item has the report delivery identity.")
     return matches[0] if matches else None
+
+
+def _aol_client(config: dict, recipient: str) -> Any:
+    from aol_gmail_sync.bridge.imap_aol import AolImapClient
+    from aol_gmail_sync.shared.secrets import decrypt_secret
+
+    aol = config["aol"]
+    return AolImapClient(aol["imap_server"], aol["imap_port"], recipient, decrypt_secret(aol["app_password_encrypted"]))
+
+
+def _find_aol_delivery(client: Any, sender: str, recipient: str, delivery_key: str) -> bool:
+    rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
+    inbox = client.select_folder("INBOX")
+    if inbox.uidnext is None:
+        raise PilotMailError("AOL did not provide a verified Inbox UID range.")
+    if inbox.uidnext <= 1:
+        return False
+    uids = client.search_uid_range(max(1, inbox.uidnext - AOL_RECEIPT_UID_WINDOW), inbox.uidnext - 1)
+    message_ids = client.fetch_header_values_many(uids, "Message-ID")
+    if set(message_ids) != set(uids):
+        raise PilotMailError("AOL returned incomplete headers for the recent Inbox search.")
+    matches = [uid for uid, values in message_ids.items() if values == [rfc_id]]
+    if not matches:
+        return False
+    if len(matches) != 1:
+        raise PilotMailError("More than one recent AOL Inbox message has the report delivery identity.")
+    uid = matches[0]
+    fields = {name: client.fetch_header_values_many([uid], name).get(uid, [])
+              for name in ("From", "To", "Cc", "Bcc", "X-Gift-Card-Delivery-Key")}
+    if (len(fields["From"]) != 1 or not _has_one_address(fields["From"][0], sender)
+            or len(fields["To"]) != 1 or not _has_one_address(fields["To"][0], recipient)
+            or fields["Cc"] or fields["Bcc"] or fields["X-Gift-Card-Delivery-Key"] not in ([], [digest])):
+        raise PilotMailError("The AOL Inbox item for this delivery key could not be verified.")
+    return True
 
 
 def _delivery_files(paths: Iterable[Path]) -> list[dict]:
@@ -296,14 +345,15 @@ def _delivery_files(paths: Iterable[Path]) -> list[dict]:
     return files
 
 
-def _send_delivery(service: Any, address: str, delivery_key: str, subject: str, body: str, files: list[dict]) -> str:
-    already_sent = _find_delivery(service, address, delivery_key)
+def _send_delivery(service: Any, sender: str, recipient: str, delivery_key: str, subject: str,
+                   body: str, files: list[dict]) -> str:
+    already_sent = _find_delivery(service, sender, recipient, delivery_key)
     if already_sent:
         return already_sent
-    rfc_id, digest = _delivery_identity(delivery_key, address)
+    rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
     message = EmailMessage(policy=policy.SMTP)
-    message["From"] = address
-    message["To"] = address
+    message["From"] = sender
+    message["To"] = recipient
     message["Subject"] = subject
     message["Message-ID"] = rfc_id
     message["X-Gift-Card-Delivery-Key"] = digest
@@ -389,24 +439,31 @@ def _run(operation: str, data: dict) -> Any:
     reader = open_gmail_read_access(paths["gmail_credentials"], paths["gmail_reader_token"])
     if operation == "find_activity":
         return _find_activity(reader.service, data["store"], date.fromisoformat(data["period"]))
-    address = _profile(reader.service)
+    sender = _profile(reader.service)
     if operation == "find_delivery":
-        return _find_delivery(reader.service, address, data["delivery_key"])
+        return _find_delivery(reader.service, sender, _aol_recipient(config), data["delivery_key"])
+    if operation == "find_aol_delivery":
+        recipient = _aol_recipient(config)
+        with _aol_client(config, recipient) as client:
+            return _find_aol_delivery(client, sender, recipient, data["delivery_key"])
     if operation not in {"validate_delivery", "mark_read", "send_delivery"}:
         raise PilotMailError("Unknown Gift Card mail operation.")
     if not token_has_scopes(paths["gmail_token"], CLEANUP_SCOPES):
         raise PilotMailError("The existing Gmail bridge token lacks the authorized modify scope.")
     writer = GmailImporter(paths["gmail_credentials"], paths["gmail_token"], scopes=CLEANUP_SCOPES,
                            request_timeout_seconds=30, mutation_retries=0)
-    if _profile(writer.service) != address:
+    if _profile(writer.service) != sender:
         raise PilotMailError("The Gmail reader and writer authorize different mailbox identities.")
-    if operation == "validate_delivery":
-        _find_delivery(writer.service, address, "weekly-gift-card-pilot-authorization-check")
-        return None
     if operation == "mark_read":
         data["period"] = date.fromisoformat(data["period"])
         return _mark_read(reader, writer, config, paths["state"], **data)
-    return _send_delivery(writer.service, address, **data)
+    recipient = _aol_recipient(config)
+    with _aol_client(config, recipient) as client:
+        client.select_folder("INBOX")
+    if operation == "validate_delivery":
+        _find_delivery(writer.service, sender, recipient, "weekly-gift-card-pilot-authorization-check")
+        return None
+    return _send_delivery(writer.service, sender, recipient, **data)
 
 
 if __name__ == "__main__":

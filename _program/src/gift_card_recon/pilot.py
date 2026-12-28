@@ -56,6 +56,38 @@ def _write_json(path: Path, payload: dict) -> None:
     _atomic_write(path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
+def _confirmed_closed_dates(week_root: Path, week: date) -> dict[str, frozenset[date]]:
+    path = week_root / "confirmed-closures.json"
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict) or payload.get("week_end") != week.isoformat():
+        raise ValueError("Closure confirmation does not match the requested reporting week.")
+    entries = payload.get("closures")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Closure confirmation must list the approved stores and dates.")
+    result: dict[str, set[date]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Each closure must be an object.")
+        store = entry.get("store")
+        confirmed_by = entry.get("confirmed_by")
+        if not isinstance(store, str) or store not in STORE_CONFIGS or not isinstance(confirmed_by, str) or not confirmed_by.strip():
+            raise ValueError("Each closure needs a known store and the source of confirmation.")
+        try:
+            raw_date = entry["business_date"]
+            closed = date.fromisoformat(raw_date)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Each closure needs an ISO business date.") from exc
+        if closed.isoformat() != raw_date or not 0 <= (week - closed).days < 7:
+            raise ValueError("A confirmed closure must fall within its exact reporting week.")
+        dates = result.setdefault(store, set())
+        if closed in dates:
+            raise ValueError("A confirmed store and closure date may be recorded only once.")
+        dates.add(closed)
+    return {store: frozenset(dates) for store, dates in result.items()}
+
+
 def _private_dropbox_link(workbook: Path, dropbox: Path) -> str | None:
     try:
         relative = workbook.resolve().relative_to(dropbox.resolve())
@@ -117,7 +149,8 @@ def _collect_store(mail, store: str, week: date, scratch: Path, activity_dir: Pa
 
 
 def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
-                     root: Path, scratch: Path, execute: bool) -> dict[str, StoreOutcome]:
+                     root: Path, scratch: Path, execute: bool,
+                     confirmed_closed_dates: dict[str, frozenset[date]]) -> dict[str, StoreOutcome]:
     outcomes = {}
     input_root = scratch / "weekly-intake"
     for store in STORE_CONFIGS:
@@ -138,7 +171,10 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
         if outcome.status != "STAGED":
             continue
         try:
-            config = get_operations_store_config(store, operations_root=operations, dropbox_root=dropbox)
+            config = get_operations_store_config(
+                store, operations_root=operations, dropbox_root=dropbox,
+                confirmed_closed_dates=confirmed_closed_dates.get(store, frozenset()),
+            )
             prepared = prepare_weekly_reconciliation(
                 store=store, activity_path=input_root / store / "activity" / _activity_filename(store, week),
                 config=config, expected_week_end=week,
@@ -146,6 +182,7 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
             readiness = assess_weekly_readiness(
                 operations_root=operations, input_root=input_root, stores=[store],
                 dropbox_root=dropbox, expected_week_end=week,
+                confirmed_closed_dates=confirmed_closed_dates,
             )[0]
             outcome.status = readiness.disposition
             outcome.message = " ".join(readiness.reasons) or "Darden Activity and MICROS coverage verified."
@@ -163,7 +200,7 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
             report = run_weekly_reconciliations(
                 input_root=input_root, operations_root=operations, dropbox_root=dropbox,
                 archive_root=archive, output_dir=operations / "03 Finished Reports" / "Weekly",
-                stores=[store], expected_week_end=week,
+                stores=[store], expected_week_end=week, confirmed_closed_dates=confirmed_closed_dates,
             )[0]
             if report.status not in {"created", "duplicate"} or not report.result_id or not report.output_path:
                 outcome.status = "HELD"
@@ -199,8 +236,8 @@ def _collect_and_run(*, mail, week: date, operations: Path, dropbox: Path,
 
 
 def _deliver_once(mail, week: date, outcomes: dict[str, StoreOutcome], week_root: Path) -> str:
-    receipt = week_root / "delivery.json"
-    key = f"gift-card-weekly-{week.isoformat()}"
+    receipt = week_root / "delivery-aol.json"
+    key = f"gift-card-weekly-aol-{week.isoformat()}"
     existing = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else None
     if existing and existing.get("state") == "sent":
         return "already_sent"
@@ -256,18 +293,22 @@ def main(argv: list[str] | None = None) -> int:
     state = args.state_root.resolve()
     week_root = state / "weeks" / args.week_ending.isoformat()
     with writer_lock(state / "lock"):
+        confirmed_closed_dates = _confirmed_closed_dates(week_root, args.week_ending)
         mail = open_pilot_mail(allow_mark_read=args.execute, allow_send=args.deliver or args.verify_delivery)
         with tempfile.TemporaryDirectory(prefix="working-", dir=state) as scratch:
             outcomes = _collect_and_run(
                 mail=mail, week=args.week_ending, operations=args.operations_root,
                 dropbox=args.dropbox_root, root=week_root, scratch=Path(scratch), execute=args.execute,
+                confirmed_closed_dates=confirmed_closed_dates,
             )
         record = {"week_end": args.week_ending.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
                   "mode": "execute" if args.execute else "dry_run",
                   "operations_root": str(args.operations_root.resolve()),
                   "dropbox_root": str(args.dropbox_root.resolve()),
+                  "confirmed_closures": {store: [day.isoformat() for day in sorted(days)]
+                                         for store, days in confirmed_closed_dates.items()},
                   "stores": {store: asdict(outcome) for store, outcome in outcomes.items()},
-                  "delivery": "disabled"}
+                  "delivery": "disabled", "delivery_destination": "aol"}
         status_file = week_root / ("last-run.json" if args.execute else "dry-run.json")
         if args.verify_delivery:
             try:

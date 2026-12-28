@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from hashlib import sha256
 from types import SimpleNamespace
@@ -109,3 +110,28 @@ def test_uncertain_digest_is_not_sent_twice(tmp_path):
 
     assert pilot._deliver_once(mail, WEEK, outcomes, tmp_path) == "held_prior_send_uncertain"
     assert len(mail.sent) == 1
+
+
+def test_aol_delivery_has_a_separate_receipt_from_the_earlier_gmail_destination(tmp_path):
+    prior_delivery = tmp_path / "delivery.json"
+    prior_delivery.write_text('{"state": "sent", "message_id": "old-gmail-delivery"}', encoding="utf-8")
+    mail = Mail()
+    result = {"9354": pilot.StoreOutcome("PASS", "Verified report.")}
+
+    assert pilot._deliver_once(mail, WEEK, result, tmp_path) == "sent"
+    assert mail.sent[0][0] == "gift-card-weekly-aol-2026-12-20"
+    assert (tmp_path / "delivery-aol.json").is_file()
+    assert json.loads(prior_delivery.read_text(encoding="utf-8"))["message_id"] == "old-gmail-delivery"
+
+
+def test_confirmed_closures_are_bound_to_the_recorded_week_and_store(tmp_path):
+    evidence = tmp_path / "confirmed-closures.json"
+    document = {"week_end": WEEK.isoformat(), "closures": [
+        {"store": "9354", "business_date": "2026-12-18", "confirmed_by": "operator"},
+    ]}
+    evidence.write_text(json.dumps(document), encoding="utf-8")
+    assert pilot._confirmed_closed_dates(tmp_path, WEEK) == {"9354": frozenset({date(2026, 12, 18)})}
+    document["closures"][0]["business_date"] = "2026-12-21"
+    evidence.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="exact reporting week"):
+        pilot._confirmed_closed_dates(tmp_path, WEEK)

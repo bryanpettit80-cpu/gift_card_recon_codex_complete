@@ -5,6 +5,7 @@ from datetime import date
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +15,7 @@ from gift_card_recon import pilot_mail as mail
 
 PERIOD = date(2026, 12, 27)
 ADDRESS = "owner@example.com"
+AOL = "owner@aol.com"
 ACTIVITY = mail.OLE_HEADER + b"synthetic workbook"
 SUBJECT = "Gift Card Activity For Restaurant Number 9354 for 12/21/2026 - 12/27/2026"
 FILENAME = "12.27.2026 9354 Gift Card Activity.xls"
@@ -127,13 +129,14 @@ def test_sender_has_one_verified_recipient_and_will_not_replay():
     messages.send.return_value.execute.return_value = {"id": "sent-id"}
     files = [{"name": "summary.html", "content": mail._encode(b"<p>Synthetic report</p>")}]
 
-    assert mail._send_delivery(service, ADDRESS, "run-1", "Gift Card summary", "Report attached", files) == "sent-id"
+    assert mail._send_delivery(service, ADDRESS, AOL, "run-1", "Gift Card summary", "Report attached", files) == "sent-id"
     sent = messages.send.call_args.kwargs
     wire_message = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent["body"]["raw"]))
     assert sent["userId"] == "me"
-    assert wire_message["From"] == wire_message["To"] == ADDRESS
+    assert wire_message["From"] == ADDRESS
+    assert wire_message["To"] == AOL
     assert wire_message["Cc"] is None and wire_message["Bcc"] is None
-    assert wire_message["Message-ID"] == mail._delivery_identity("run-1", ADDRESS)[0]
+    assert wire_message["Message-ID"] == mail._delivery_identity("run-1", ADDRESS, AOL)[0]
     assert next(wire_message.iter_attachments()).get_filename() == "summary.html"
     messages.send.return_value.execute.assert_called_once_with(num_retries=0)
 
@@ -141,7 +144,24 @@ def test_sender_has_one_verified_recipient_and_will_not_replay():
 def test_verified_sent_item_suppresses_duplicate_send():
     service = MagicMock()
     messages = service.users().messages()
-    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS)
+    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS, AOL)
+    messages.list.return_value.execute.return_value = {"messages": [{"id": "sent-id"}]}
+    messages.get.return_value.execute.return_value = {
+        "id": "sent-id", "labelIds": ["SENT"],
+        "payload": {"headers": [{"name": k, "value": v} for k, v in {
+            "From": ADDRESS, "To": AOL, "Message-ID": rfc_id, "X-Gift-Card-Delivery-Key": digest,
+        }.items()]},
+    }
+
+    assert mail._send_delivery(service, ADDRESS, AOL, "run-1", "Gift Card summary", "Report attached", []) == "sent-id"
+    messages.send.assert_not_called()
+
+
+def test_delivery_identity_and_sent_lookup_require_exact_aol_recipient():
+    service = MagicMock()
+    messages = service.users().messages()
+    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS, AOL)
+    assert (rfc_id, digest) != mail._delivery_identity("run-1", ADDRESS, ADDRESS)
     messages.list.return_value.execute.return_value = {"messages": [{"id": "sent-id"}]}
     messages.get.return_value.execute.return_value = {
         "id": "sent-id", "labelIds": ["SENT"],
@@ -150,8 +170,32 @@ def test_verified_sent_item_suppresses_duplicate_send():
         }.items()]},
     }
 
-    assert mail._send_delivery(service, ADDRESS, "run-1", "Gift Card summary", "Report attached", []) == "sent-id"
-    messages.send.assert_not_called()
+    with pytest.raises(mail.PilotMailError, match="could not be verified"):
+        mail._find_delivery(service, ADDRESS, AOL, "run-1")
+
+
+def test_configured_aol_mailbox_must_be_one_authorized_address():
+    config = {"aol": {"email": "Owner@AOL.COM", "imap_server": "imap.aol.com", "imap_port": 993}}
+    assert mail._aol_recipient(config) == AOL
+    config["aol"]["email"] += ", another@aol.com"
+    with pytest.raises(mail.PilotMailError, match="identity could not be verified"):
+        mail._aol_recipient(config)
+
+
+def test_aol_receipt_looks_up_exact_message_in_recent_inbox_with_header_reads():
+    client = MagicMock()
+    client.select_folder.return_value = SimpleNamespace(uidnext=1042)
+    client.search_uid_range.return_value = [1038, 1041]
+    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS, AOL)
+    client.fetch_header_values_many.side_effect = [
+        {1038: ["<unrelated@example.com>"], 1041: [rfc_id]},
+        {1041: [ADDRESS]}, {1041: [AOL]}, {1041: []}, {1041: []}, {1041: [digest]},
+    ]
+
+    assert mail._find_aol_delivery(client, ADDRESS, AOL, "run-1")
+    client.select_folder.assert_called_once_with("INBOX")
+    client.search_uid_range.assert_called_once_with(42, 1041)
+    client.conn.assert_not_called()
 
 
 def test_bridge_timeout_does_not_return_provider_output(monkeypatch):

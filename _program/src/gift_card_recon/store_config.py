@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -27,6 +28,7 @@ class StoreConfig:
     gift_card_payment_tenders: frozenset[str] = frozenset(
         {"G C Payment", "Gift Card Payment"}
     )
+    confirmed_closed_dates: frozenset[date] = frozenset()
 
     @property
     def report_heading(self) -> str:
@@ -91,6 +93,7 @@ def get_operations_store_config(
     *,
     operations_root: Path,
     dropbox_root: Path | None = None,
+    confirmed_closed_dates: frozenset[date] = frozenset(),
 ) -> StoreConfig:
     """Return a store config whose Micros source is anchored to a known root.
 
@@ -105,4 +108,7 @@ def get_operations_store_config(
         micros_path = Path(operations_root) / config.micros_default_path
     else:
         micros_path = Path(dropbox_root) / config.micros_dropbox_relative_path
-    return replace(config, micros_default_path=micros_path.resolve(strict=False))
+    return replace(
+        config, micros_default_path=micros_path.resolve(strict=False),
+        confirmed_closed_dates=confirmed_closed_dates,
+    )

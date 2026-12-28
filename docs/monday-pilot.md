@@ -1,8 +1,10 @@
 # Monday Gift Card pilot
 
-Windows Task Scheduler starts the weekly pilot at noon Eastern under the operator's signed-in account. A held run has up to three hourly retries that Monday. The pilot sends one Gmail digest to the authenticated owner when both stores are ready or at the final attempt. It uses the existing AOL-to-Gmail installation and reporting runtime. The ordinary weekly and monthly launchers are available independently.
+Windows Task Scheduler starts the weekly pilot at noon Eastern under the operator's signed-in account. A held run has up to three hourly retries that Monday. The pilot sends one digest to the operator's configured AOL inbox when both stores are ready or at the final attempt. It uses the existing AOL-to-Gmail installation and reporting runtime. The ordinary weekly and monthly launchers are available independently.
 
 The pilot downloads only the Darden Activity reports for the expected Monday–Sunday period and configured store numbers. It uses each workbook's store and dates, validates daily MICROS coverage, and archives completed reports through the normal reconciliation service. Activity files are staged privately under `%LOCALAPPDATA%\GiftCardRecon\pilot`. Verified original attachments are saved before an unread message is marked read. The bridge verifies the same message in AOL and Gmail. Duplicate sources are compared by business content. Conflicting inputs, missing coverage, and unapproved corrections remain held.
+
+For an operator-confirmed one-time closure, the week's local `confirmed-closures.json` records its ISO `week_end` and a `closures` list. Each entry names its `store`, ISO `business_date`, and `confirmed_by` source. The exception applies only to that store and date, and it requires zero Darden activity and MICROS tender movement in the available evidence.
 
 The digest links to finished workbooks in the existing authenticated Dropbox folder. Variance summaries are PDF attachments with a JSON sidecar saved locally. The routine searches exact-date gift-card tender evidence after finding a variance. It shows daily and weekly differences, and it distinguishes reference-linked checks from unresolved candidates. The dossier is for the owner's review and forwarding to Darden. It excludes full card numbers and unrelated receipt lines. The reconciliation's existing explanation and correction controls apply.
 
@@ -17,7 +19,7 @@ From the release's `_program` directory, substitute the operator's local paths a
     -StateRoot $StateRoot -WeekEnding $WeekEnding -VerifyDelivery
 ```
 
-The dry run reads Gmail and MICROS, tests the existing Gmail delivery authorization, and saves `weeks\<Sunday>\dry-run.json`. It leaves source messages unread, uses temporary copies to validate inputs and render evidence, and leaves operational reports and archives untouched. A dry run with a missing required date is held. Use a verified completed week to check that the inputs and the delivery account work.
+The dry run reads Gmail and MICROS, verifies the AOL delivery destination, and saves `weeks\<Sunday>\dry-run.json`. It leaves source messages unread, uses temporary copies to validate inputs and render evidence, and leaves operational reports and archives untouched. A dry run with a missing required date is held. Use a verified completed week to check that the inputs and the delivery account work.
 
 ```powershell
 .\register_monday_pilot.ps1 -OperationsRoot $OperationsRoot -DropboxRoot $DropboxRoot `

@@ -717,6 +717,7 @@ def _write_daily_evidence(
     pos_by_date = micros.daily_pos_by_date
     activity_magnitude = activity_evidence.daily_activity_magnitude
     accepted_closed = set(micros.accepted_closed_dates)
+    confirmed_closed = set(micros.accepted_confirmed_closed_dates)
     fieldnames = [
         "business_date",
         "pos_gift_card_issue",
@@ -726,23 +727,26 @@ def _write_daily_evidence(
         "tender_date_observed",
         "coverage_status",
     ]
+    if confirmed_closed:
+        fieldnames.append("confirmed_closure")
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()
         current = activity_evidence.period_start
         while current <= activity_evidence.period_end:
             pos = pos_by_date.get(current)
-            writer.writerow(
-                {
-                    "business_date": current.isoformat(),
-                    "pos_gift_card_issue": _decimal_text(pos.pos_gift_card_issue if pos else Decimal("0.00")),
-                    "pos_gift_card_payment": _decimal_text(pos.pos_gift_card_payment if pos else Decimal("0.00")),
-                    "tender_gift_card_payment": _decimal_text(micros.daily_tender.get(current, Decimal("0.00"))),
-                    "activity_magnitude": _decimal_text(activity_magnitude.get(current, Decimal("0.00"))),
-                    "tender_date_observed": str(current in micros.tender_observed_dates).lower(),
-                    "coverage_status": "accepted scheduled closure" if current in accepted_closed else "complete",
-                }
-            )
+            row = {
+                "business_date": current.isoformat(),
+                "pos_gift_card_issue": _decimal_text(pos.pos_gift_card_issue if pos else Decimal("0.00")),
+                "pos_gift_card_payment": _decimal_text(pos.pos_gift_card_payment if pos else Decimal("0.00")),
+                "tender_gift_card_payment": _decimal_text(micros.daily_tender.get(current, Decimal("0.00"))),
+                "activity_magnitude": _decimal_text(activity_magnitude.get(current, Decimal("0.00"))),
+                "tender_date_observed": str(current in micros.tender_observed_dates).lower(),
+                "coverage_status": "accepted scheduled closure" if current in accepted_closed else "complete",
+            }
+            if confirmed_closed:
+                row["confirmed_closure"] = str(current in confirmed_closed).lower()
+            writer.writerow(row)
             current = date.fromordinal(current.toordinal() + 1)
 
 
@@ -792,7 +796,7 @@ def _build_manifest(
     )
     archived_report_record = _artifact_record(archived_report, "report", Path("report") / archived_report.name)
     evidence_record = _artifact_record(evidence_path, "weekly_pos_tender_evidence", Path("pos") / evidence_path.name)
-    return {
+    manifest = {
         "schema_version": 1,
         "store": store,
         "period": period,
@@ -837,6 +841,9 @@ def _build_manifest(
         },
         "archive_path": str(package_path.resolve()),
     }
+    if micros.accepted_confirmed_closed_dates:
+        manifest["confirmed_closed_dates"] = [day.isoformat() for day in micros.accepted_confirmed_closed_dates]
+    return manifest
 
 
 def _artifact_record(path: Path, role: str, relative_path: Path) -> dict[str, Any]:
@@ -991,6 +998,9 @@ def _verify_manifest_controls(package_path, manifest, activity):
              for row in rows]
     if daily != manifest["daily_pos_tender"]:
         raise ValueError("Manifest daily controls do not match the archived POS/tender evidence.")
+    confirmed_closed = [row["business_date"] for row in rows if row.get("confirmed_closure") == "true"]
+    if manifest.get("confirmed_closed_dates", []) != confirmed_closed:
+        raise ValueError("Manifest confirmed closures do not match the archived POS/tender evidence.")
     rollup = rollup_activity_file(activity, set())
     pos_issue = sum((Decimal(row["pos_gift_card_issue"]) for row in rows), Decimal("0"))
     pos_payment = sum((Decimal(row["pos_gift_card_payment"]) for row in rows), Decimal("0"))

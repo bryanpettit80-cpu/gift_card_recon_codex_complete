@@ -130,7 +130,8 @@ def _monthly_live_sources(*, store: str, fiscal, input_root: Path, intended_inpu
 def assess_weekly_readiness(*, operations_root: Path, input_root: Path | None = None,
                             stores: Sequence[str] | None = None, dropbox_root: Path | None = None,
                             archive_root: Path | None = None, output_root: Path | None = None,
-                            expected_week_end: date | None = None) -> list[ReadinessResult]:
+                            expected_week_end: date | None = None,
+                            confirmed_closed_dates: Mapping[str, frozenset[date]] | None = None) -> list[ReadinessResult]:
     from gift_card_recon.weekly_service import (_load_existing_package, _prepare_activity_evidence,
         _prepare_weekly_from_activity, _weekly_input_id, _weekly_totals, historical_controls_available,
         iso_week_period, weekly_preparation_identity)
@@ -161,7 +162,10 @@ def assess_weekly_readiness(*, operations_root: Path, input_root: Path | None = 
                 continue
             if len(paths) != 1:
                 raise ParseError(f"Expected exactly one weekly Activity report; found {len(paths)}.")
-            config = get_operations_store_config(store, operations_root=operations_root, dropbox_root=dropbox_root)
+            config = get_operations_store_config(
+                store, operations_root=operations_root, dropbox_root=dropbox_root,
+                confirmed_closed_dates=(confirmed_closed_dates or {}).get(store, frozenset()),
+            )
             activity, activity_evidence, source = _prepare_activity_evidence(
                 store=store, activity_path=paths[0], expected_week_end=expected_week_end,
             )

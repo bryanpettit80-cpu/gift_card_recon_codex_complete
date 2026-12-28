@@ -58,8 +58,12 @@ def run_weekly_reconciliations(
     dropbox_root: Path | None = None,
     approved_corrections: Mapping[str, str] | None = None,
     expected_week_end: date | None = None,
+    confirmed_closed_dates: Mapping[str, frozenset[date]] | None = None,
 ) -> list[AutoRunReport]:
     """Run every discovered store independently; one blocked store never hides another."""
+
+    if confirmed_closed_dates and expected_week_end is None:
+        raise ValueError("Confirmed closure dates require an explicit expected week ending.")
 
     input_root = Path(input_root)
     operations_root = Path(operations_root) if operations_root is not None else input_root
@@ -99,6 +103,7 @@ def run_weekly_reconciliations(
             store,
             operations_root=operations_root,
             dropbox_root=dropbox_root,
+            confirmed_closed_dates=(confirmed_closed_dates or {}).get(store, frozenset()),
         )
         reports.append(
             _run_one_weekly(
