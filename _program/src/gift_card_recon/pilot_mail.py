@@ -50,6 +50,13 @@ class MailAttachment:
     unread: bool
 
 
+@dataclass(frozen=True)
+class _SentDelivery:
+    message_id: str
+    rfc_id: str
+    digest: str
+
+
 class GiftCardPilotMail:
     """Invoke mail operations with the pinned dependencies of the active bridge."""
 
@@ -274,26 +281,47 @@ def _delivery_identity(delivery_key: str, sender: str, recipient: str) -> tuple[
     return f"<gift-card-pilot-{digest}@{sender.split('@', 1)[1]}>", digest
 
 
-def _find_delivery(service: Any, sender: str, recipient: str, delivery_key: str) -> str | None:
+def _find_sent_delivery(service: Any, sender: str, recipient: str, delivery_key: str) -> _SentDelivery | None:
     rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
+    ids = set(_list_ids(service, f"in:sent rfc822msgid:{rfc_id}"))
+    week = re.fullmatch(r"gift-card-weekly-aol-(\d{4}-\d{2}-\d{2})", delivery_key)
+    subject = None
+    if week:
+        week_end = week[1]
+        subject = f"Gift Card Reconciliation | Week ending {week_end}"
+        # Gmail can replace the RFC Message-ID on delivery. The digest and
+        # exact route still distinguish the report from other weekly subjects.
+        ids.update(_list_ids(service, f'in:sent to:{recipient} subject:"Gift Card Reconciliation" '
+                                     f'subject:"Week ending {week_end}"'))
     matches = []
-    for message_id in _list_ids(service, f"in:sent rfc822msgid:{rfc_id}"):
+    for message_id in sorted(ids):
         result = service.users().messages().get(
             userId="me", id=message_id, format="metadata", fields="id,labelIds,payload(headers)",
-            metadataHeaders=["Message-ID", "From", "To", "Cc", "Bcc", "X-Gift-Card-Delivery-Key"],
+            metadataHeaders=["Message-ID", "From", "To", "Cc", "Bcc", "X-Gift-Card-Delivery-Key", "Subject"],
         ).execute(num_retries=2)
         headers = result.get("payload", {})
+        actual_id = _header(headers, "Message-ID")
+        delivery_headers = [entry["value"] for entry in headers.get("headers", ())
+                            if entry["name"].casefold() == "x-gift-card-delivery-key"]
+        if digest not in delivery_headers and actual_id != rfc_id:
+            continue
         if (result.get("id") == message_id and "SENT" in result.get("labelIds", ())
-                and _header(headers, "Message-ID") == rfc_id and _header(headers, "X-Gift-Card-Delivery-Key") == digest
+                and delivery_headers == [digest] and (subject is None or _header(headers, "Subject") == subject)
+                and re.fullmatch(r"<[A-Za-z0-9.!#$%&'*+\-/=?^_`{|}~]+@[A-Za-z0-9.-]+>", actual_id)
                 and _has_one_address(_header(headers, "From"), sender)
                 and _has_one_address(_header(headers, "To"), recipient)
                 and not any(entry["name"].casefold() in {"cc", "bcc"} for entry in headers.get("headers", ()))):
-            matches.append(message_id)
+            matches.append(_SentDelivery(message_id, actual_id, digest))
         else:
             raise PilotMailError("The Sent item for this delivery key could not be verified.")
     if len(matches) > 1:
         raise PilotMailError("More than one Sent item has the report delivery identity.")
     return matches[0] if matches else None
+
+
+def _find_delivery(service: Any, sender: str, recipient: str, delivery_key: str) -> str | None:
+    sent = _find_sent_delivery(service, sender, recipient, delivery_key)
+    return sent.message_id if sent else None
 
 
 def _aol_client(config: dict, recipient: str) -> Any:
@@ -304,8 +332,7 @@ def _aol_client(config: dict, recipient: str) -> Any:
     return AolImapClient(aol["imap_server"], aol["imap_port"], recipient, decrypt_secret(aol["app_password_encrypted"]))
 
 
-def _find_aol_delivery(client: Any, sender: str, recipient: str, delivery_key: str) -> bool:
-    rfc_id, digest = _delivery_identity(delivery_key, sender, recipient)
+def _find_aol_delivery(client: Any, sender: str, recipient: str, sent: _SentDelivery) -> bool:
     inbox = client.select_folder("INBOX")
     if inbox.uidnext is None:
         raise PilotMailError("AOL did not provide a verified Inbox UID range.")
@@ -315,7 +342,7 @@ def _find_aol_delivery(client: Any, sender: str, recipient: str, delivery_key: s
     message_ids = client.fetch_header_values_many(uids, "Message-ID")
     if set(message_ids) != set(uids):
         raise PilotMailError("AOL returned incomplete headers for the recent Inbox search.")
-    matches = [uid for uid, values in message_ids.items() if values == [rfc_id]]
+    matches = [uid for uid, values in message_ids.items() if values == [sent.rfc_id]]
     if not matches:
         return False
     if len(matches) != 1:
@@ -325,7 +352,7 @@ def _find_aol_delivery(client: Any, sender: str, recipient: str, delivery_key: s
               for name in ("From", "To", "Cc", "Bcc", "X-Gift-Card-Delivery-Key")}
     if (len(fields["From"]) != 1 or not _has_one_address(fields["From"][0], sender)
             or len(fields["To"]) != 1 or not _has_one_address(fields["To"][0], recipient)
-            or fields["Cc"] or fields["Bcc"] or fields["X-Gift-Card-Delivery-Key"] not in ([], [digest])):
+            or fields["Cc"] or fields["Bcc"] or fields["X-Gift-Card-Delivery-Key"] != [sent.digest]):
         raise PilotMailError("The AOL Inbox item for this delivery key could not be verified.")
     return True
 
@@ -444,8 +471,11 @@ def _run(operation: str, data: dict) -> Any:
         return _find_delivery(reader.service, sender, _aol_recipient(config), data["delivery_key"])
     if operation == "find_aol_delivery":
         recipient = _aol_recipient(config)
+        sent = _find_sent_delivery(reader.service, sender, recipient, data["delivery_key"])
+        if sent is None:
+            return False
         with _aol_client(config, recipient) as client:
-            return _find_aol_delivery(client, sender, recipient, data["delivery_key"])
+            return _find_aol_delivery(client, sender, recipient, sent)
     if operation not in {"validate_delivery", "mark_read", "send_delivery"}:
         raise PilotMailError("Unknown Gift Card mail operation.")
     if not token_has_scopes(paths["gmail_token"], CLEANUP_SCOPES):

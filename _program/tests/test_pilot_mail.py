@@ -174,6 +174,58 @@ def test_delivery_identity_and_sent_lookup_require_exact_aol_recipient():
         mail._find_delivery(service, ADDRESS, AOL, "run-1")
 
 
+def test_weekly_sent_search_uses_verified_digest_when_gmail_rewrites_message_id():
+    service = MagicMock()
+    messages = service.users().messages()
+    key = "gift-card-weekly-aol-2026-12-27"
+    _, digest = mail._delivery_identity(key, ADDRESS, AOL)
+    actual_id = "<provider+assigned=123@mail.gmail.com>"
+    subject = "Gift Card Reconciliation | Week ending 2026-12-27"
+    messages.list.return_value.execute.side_effect = [
+        {}, {"messages": [{"id": "other-same-subject"}, {"id": "sent-id"}]},
+    ]
+    expected = {"From": ADDRESS, "To": AOL, "Message-ID": actual_id, "Subject": subject,
+                "X-Gift-Card-Delivery-Key": digest}
+    messages.get.return_value.execute.side_effect = [
+        {"id": "other-same-subject", "labelIds": ["SENT"], "payload": {"headers": [
+            {"name": "Subject", "value": subject}, {"name": "To", "value": AOL},
+        ]}},
+        {"id": "sent-id", "labelIds": ["SENT"], "payload": {"headers": [
+            {"name": name, "value": value} for name, value in expected.items()
+        ]}},
+    ]
+
+    sent = mail._find_sent_delivery(service, ADDRESS, AOL, key)
+    assert sent == mail._SentDelivery("sent-id", actual_id, digest)
+    assert f'to:{AOL} subject:"Gift Card Reconciliation" subject:"Week ending 2026-12-27"' in (
+        messages.list.call_args.kwargs["q"]
+    )
+
+
+def test_two_deliveries_with_same_verified_digest_block_replay():
+    service = MagicMock()
+    messages = service.users().messages()
+    key = "gift-card-weekly-aol-2026-12-27"
+    _, digest = mail._delivery_identity(key, ADDRESS, AOL)
+    subject = "Gift Card Reconciliation | Week ending 2026-12-27"
+    messages.list.return_value.execute.side_effect = [
+        {"messages": [{"id": "id1"}]}, {"messages": [{"id": "id1"}, {"id": "id2"}]},
+    ]
+    messages.get.return_value.execute.side_effect = [
+        {"id": message_id, "labelIds": ["SENT"], "payload": {"headers": [
+            {"name": name, "value": value} for name, value in {
+                "From": ADDRESS, "To": AOL, "Message-ID": f"<{message_id}@mail.gmail.com>",
+                "Subject": subject, "X-Gift-Card-Delivery-Key": digest,
+            }.items()
+        ]}}
+        for message_id in ("id1", "id2")
+    ]
+
+    with pytest.raises(mail.PilotMailError, match="More than one Sent item"):
+        mail._send_delivery(service, ADDRESS, AOL, key, subject, "body", [])
+    messages.send.assert_not_called()
+
+
 def test_configured_aol_mailbox_must_be_one_authorized_address():
     config = {"aol": {"email": "Owner@AOL.COM", "imap_server": "imap.aol.com", "imap_port": 993}}
     assert mail._aol_recipient(config) == AOL
@@ -186,13 +238,15 @@ def test_aol_receipt_looks_up_exact_message_in_recent_inbox_with_header_reads():
     client = MagicMock()
     client.select_folder.return_value = SimpleNamespace(uidnext=1042)
     client.search_uid_range.return_value = [1038, 1041]
-    rfc_id, digest = mail._delivery_identity("run-1", ADDRESS, AOL)
+    _, digest = mail._delivery_identity("run-1", ADDRESS, AOL)
+    rfc_id = "<provider+assigned=123@mail.gmail.com>"
+    sent = mail._SentDelivery("sent-id", rfc_id, digest)
     client.fetch_header_values_many.side_effect = [
         {1038: ["<unrelated@example.com>"], 1041: [rfc_id]},
         {1041: [ADDRESS]}, {1041: [AOL]}, {1041: []}, {1041: []}, {1041: [digest]},
     ]
 
-    assert mail._find_aol_delivery(client, ADDRESS, AOL, "run-1")
+    assert mail._find_aol_delivery(client, ADDRESS, AOL, sent)
     client.select_folder.assert_called_once_with("INBOX")
     client.search_uid_range.assert_called_once_with(42, 1041)
     client.conn.assert_not_called()
